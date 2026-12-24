@@ -1,0 +1,102 @@
+name: Sync magpie packages
+
+# Puts the packages of a magpie-istoreos release onto this repository's iStore
+# submission branch. It lives on a branch of its own, not inside the pull
+# request, so the PR stays four package files and nothing else.
+#
+# Everything happens inside GitHub: the release's assets are downloaded here
+# and committed here, so nothing large is pushed over a home link.
+#
+# Run it by hand from the Actions tab: the release tag to take (v0.1.7217-1)
+# and the branch to commit to (add-magpie-0.1.7217).
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag in dingguotu/magpie-istoreos (v0.1.7217-1)'
+        required: true
+        default: 'v0.1.7217-1'
+      branch:
+        description: 'Branch to commit the packages to'
+        required: true
+        default: 'add-magpie-0.1.7217'
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          path: repo
+
+      - name: Take the packages from the release
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          base="https://github.com/dingguotu/magpie-istoreos/releases/download/$TAG"
+          cd repo
+
+          curl -fSL --retry 5 --retry-all-errors --retry-delay 3 \
+            -o /tmp/SHA256SUMS.txt "$base/SHA256SUMS.txt"
+          cat /tmp/SHA256SUMS.txt
+
+          # The ipk keeps its architecture in the file name, as iStore's ipk
+          # folders expect; an apk's name has no architecture, because the
+          # folder it is in says it: magpie-<version>-r<release>.apk.
+          ipk_x86=$(awk '/_x86_64\.ipk$/ {print $2}' /tmp/SHA256SUMS.txt)
+          ipk_arm=$(awk '/_aarch64_cortex-a53\.ipk$/ {print $2}' /tmp/SHA256SUMS.txt)
+          apk_x86=$(awk '/_x86_64\.apk$/ {print $2}' /tmp/SHA256SUMS.txt)
+          apk_arm=$(awk '/_aarch64_generic\.apk$/ {print $2}' /tmp/SHA256SUMS.txt)
+          for n in "$ipk_x86" "$ipk_arm" "$apk_x86" "$apk_arm"; do
+            if [ -z "$n" ]; then
+              echo "SHA256SUMS.txt does not name all four packages" >&2
+              exit 1
+            fi
+          done
+
+          # magpie_0.1.7217-1_x86_64.apk -> magpie-0.1.7217-r1.apk
+          apk_name() {
+            printf '%s' "$1" | sed -E 's/^magpie_([0-9][0-9.]*)-([0-9]+)_.*\.apk$/magpie-\1-r\2.apk/'
+          }
+
+          fetch() {
+            curl -fSL --retry 5 --retry-all-errors --retry-delay 3 \
+              -o "$2" "$base/$1"
+            echo "fetched $1 -> $2 ($(stat -c%s "$2") bytes)"
+          }
+
+          mkdir -p bin/packages/x86_64/nas bin/packages/aarch64_cortex-a53/nas \
+                   bin/apks/x86_64/nas bin/apks/aarch64_generic/nas
+
+          fetch "$ipk_x86" "bin/packages/x86_64/nas/$ipk_x86"
+          fetch "$ipk_arm" "bin/packages/aarch64_cortex-a53/nas/$ipk_arm"
+          fetch "$apk_x86" "bin/apks/x86_64/nas/$(apk_name "$apk_x86")"
+          fetch "$apk_arm" "bin/apks/aarch64_generic/nas/$(apk_name "$apk_arm")"
+
+          # The pages ship inside the magpie package now, so the two packages
+          # that carried them alone have no place here any more.
+          git rm -q --ignore-unmatch \
+            bin/packages/all/nas_luci/luci-app-magpie_0.1.7217-1_all.ipk \
+            bin/apks/all/nas_luci/luci-app-magpie-0.1.7217-r1.apk
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A bin
+          if git diff --cached --quiet; then
+            echo 'already up to date'
+            exit 0
+          fi
+          git commit -q -m "magpie $TAG: the packages now carry the LuCI pages
+
+The pages used to be a package of their own (luci-app-magpie); they are
+built into the magpie package now, so four packages replace the six of
+the earlier commit: one install is the service and the pages."
+          git push
+          git --no-pager log --oneline -1
+          git --no-pager show --stat --oneline HEAD | head -n 12
